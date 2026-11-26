@@ -708,6 +708,47 @@ class FleetTests(unittest.TestCase):
             for item in items: output.accept(item)
             self.assertTrue(output.failed)
 
+    def background_stream(self,first,last,notify=True):
+        return [{'type':'system','subtype':'init','session_id':'synthetic-session'},
+                {'type':'system','subtype':'task_started','task_id':'bg1','is_backgrounded':True},
+                {'type':'result','subtype':'success' if first else 'error_during_execution','is_error':not first,'result':'Parecer prematuro.'},
+                *([{'type':'system','subtype':'task_notification','task_id':'bg1','status':'completed'}] if notify else []),
+                {'type':'assistant','message':{'content':'privado'}},
+                {'type':'result','subtype':'success' if last else 'error_during_execution','is_error':not last,'result':'Parecer final.'}]
+
+    def test_last_result_decides_claude_status(self):
+        def parse(items):
+            output=runner.Output('claude')
+            for item in items: output.accept(item)
+            return output
+        done=parse(self.background_stream(True,True))
+        self.assertEqual((done.failed,done.text,done.results,done.rules),(False,'Parecer final.',2,[]))
+        self.assertNotIn('privado',json.dumps(done.diagnostics()))
+        self.assertEqual(done.diagnostics()['events'][-1],{'type':'result','subtype':'success','is_error':False})
+        recovered=parse(self.background_stream(False,True))
+        self.assertEqual((recovered.failed,recovered.text),(False,'Parecer final.'))
+        pending=parse(self.background_stream(True,True,notify=False))
+        self.assertEqual((pending.failed,pending.rules,pending.diagnostics()['pending_tasks']),(True,['background_pending'],1))
+        last_error=parse(self.background_stream(True,False))
+        self.assertEqual((last_error.failed,last_error.rules,last_error.text),(True,['result_error'],'Parecer final.'))
+        sticky=parse([{'type':'error'},*self.background_stream(True,True)])
+        self.assertEqual((sticky.failed,sticky.rules),(True,['error_event']))
+        self.assertEqual(len(parse([{'type':'system','subtype':'status'}]*30).trace),20)
+
+    def test_real_runner_background_results(self):
+        for notify,state,reason,text in [(True,'completed','','Parecer final.'),
+                                         (False,'needs_attention','cli_background_pending','Parecer final.')]:
+            self.cell('bg-%d'%notify)
+            job=self.submit(prompt=json.dumps({'record':str(self.base/'record.json'),'events':self.background_stream(True,True,notify)}))
+            self.launch(scheduler.dispatch(self.store))
+            eventually(lambda:self.store.one('SELECT state FROM jobs WHERE id=?',(job,))['state'] in ('completed','needs_attention'))
+            row=self.store.one('SELECT state,reason,exit_code FROM jobs WHERE id=?',(job,))
+            self.assertEqual((row['state'],row['reason'],row['exit_code']),(state,reason,0))
+            result=ccx.read_json(self.store.root/'jobs'/job/'result.json')
+            self.assertEqual((result['text'],result['diagnostics']['reason']),(text,reason))
+            self.assertEqual(result['diagnostics']['failure_rules'],[] if notify else ['background_pending'])
+            eventually(self.settled)
+
     def test_real_runner_unique_ticket_and_detached(self):
         self.cell()
         record=self.base/'observed.json'

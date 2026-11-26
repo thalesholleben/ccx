@@ -21,7 +21,9 @@ if sys.argv[1]=='cli':
     if prompt.get('child'):
         subprocess.Popen([sys.executable,__file__,'child',prompt['child']])
     time.sleep(prompt.get('sleep',0))
-    if prompt.get('missing'):
+    if prompt.get('events'):
+        for item in prompt['events']: print(json.dumps(item),flush=True)
+    elif prompt.get('missing'):
         print(json.dumps({'type':'system','subtype':'init','session_id':'synthetic-session'}),flush=True)
     else:
         if len(sys.argv)>2 and sys.argv[2]=='codex':

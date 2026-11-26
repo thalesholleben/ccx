@@ -43,6 +43,13 @@ Runner reivindica o ticket uma vez. Só há sucesso com terminal válido, exit 0
 resultado não vazio e nenhum erro informado. Processo perdido ou efeito ambíguo
 fica `needs_attention`. Cancelamento encerra somente a árvore daquele runner.
 
+No Claude, o status vem do último `result`: com tarefa em segundo plano o CLI emite
+um `result` prematuro e outro final, e o último vence (texto inclusive). Erro de
+stream (linha inválida, evento `error`, autenticação, saída grande) falha sempre.
+`task_started` sem `task_notification` no fim vira `cli_background_pending`.
+`result.json` traz `diagnostics`: motivo, regras que falharam e os últimos 20
+eventos só com `type`, `subtype` e `is_error`.
+
 Sem teto numérico de agentes: quantidade depende de perfis livres, cota e recursos
 da máquina. Schema 3 preserva colunas antigas max_active=0, sem usá-las como teto.
 Não existe resume automático entre contas, nem migração de chats já abertos.

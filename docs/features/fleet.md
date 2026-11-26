@@ -99,7 +99,8 @@ Sem `--prompt-file`, lê stdin. `submit` apenas enfileira; `run` inicia o servi�
 espera. `wait --timeout` retorna 124 e deixa a tarefa viva. `cancel` solicita o
 encerramento, que só é confirmado após a morte do runner. Estado ambíguo recebe
 `needs_attention`, sem repetir prompt automaticamente. Resultados privados em
-`~/.ccx/fleet/jobs/<id>/result.json`. `--request-id` deduplica submissões iguais;
+`~/.ccx/fleet/jobs/<id>/result.json`, com `diagnostics` (motivo, regras de falha e
+os últimos 20 eventos sem conteúdo). `--request-id` deduplica submissões iguais;
 reutilizar a chave com outro conteúdo é recusado.
 
 Permissão padrão `read-only`: Claude só recebe Read/Glob/Grep em plan mode; Codex
