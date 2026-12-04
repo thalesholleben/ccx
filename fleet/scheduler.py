@@ -1,11 +1,22 @@
-"""Admissão, escolha e reserva numa única transação."""
+"""Admissão e escolha de conta numa única transação.
+
+Não existe custo por tarefa. Uma conta recebe trabalho enquanto todas as janelas
+que valem para o job estão abaixo do limite de admissão (100 - margem); a margem
+absorve o trabalho que passa. Entre as admissíveis vence a mais folgada; contas
+a até TIE_POINTS da mais folgada empatam, e vence a que reseta primeiro."""
 import json
 import time
 import uuid
 
-from .store import ACTIVE, Store, event, overlaps
+from .store import Store, event, overlaps
 
 FRESH_SECONDS = 600
+TIE_POINTS = 5
+
+
+def exclusive(options):
+    # Jobs written before the 'exclusive' option: every writer was exclusive.
+    return options.get('exclusive', options['permission'] == 'write')
 
 
 def applicable(window, model):
@@ -15,36 +26,39 @@ def applicable(window, model):
     return scope.lower() in model.lower()
 
 
-def capacity(cell, windows, reserved, job, now):
+def headroom(cell, windows, model):
+    """(folga, reset) da janela mais apertada que vale para o modelo, ou None.
+
+    Folga = (100 - margem) - uso, em pontos percentuais da própria conta. Se duas
+    janelas empatam como as mais apertadas, vale o reset mais tardio: a conta só
+    sai desse aperto quando as duas renovarem. Reset nulo conta como o mais distante."""
+    tightest = None
+    for window in windows:
+        if not applicable(window, model):
+            continue
+        slack = 100 - cell['reserve'] - window['used']
+        reset = float('inf') if window['reset'] is None else window['reset']
+        if tightest is None or (slack, -reset) < (tightest[0], -tightest[1]):
+            tightest = (slack, reset)
+    return tightest
+
+
+def admission(cell, windows, model, now):
+    """((folga, reset), '') se a conta pode receber o job agora; senão (None, motivo)."""
     if cell['paused']:
         return None, 'paused'
     if cell['auth'] != 'ready':
         return None, cell['auth']
     if not windows or not 0 <= now - cell['observed'] <= FRESH_SECONDS:
         return None, 'quota_stale'
-    options = json.loads(job['options'])
-    amounts, pressures = {}, []
-    primary = None
-    for window in windows:
-        if not applicable(window, options['model']):
-            continue
-        if window['reset'] is not None and window['reset'] <= now:
-            return None, 'awaiting_reset_measurement'
-        factor = cell['weight'] if window['seconds'] <= 86400 and not window.get('model') else cell['weekly_weight']
-        cost = job['cost'] / factor
-        age = max(0, now - cell['observed'])
-        projected = window['used'] + window.get('burn', 0) * (age + 60)
-        free = 100 - projected - cell['reserve']
-        after = reserved.get(window['key'], 0) + cost
-        if after > free:
-            return None, 'draining'
-        amounts[window['key']] = cost
-        pressures.append(after / max(free, .001))
-        if window['seconds'] <= 86400 and not window.get('model'):
-            primary = pressures[-1]
-    if not amounts:
+    if any(applicable(window, model) and window['reset'] is not None and window['reset'] <= now for window in windows):
+        return None, 'awaiting_reset_measurement'
+    tightest = headroom(cell, windows, model)
+    if tightest is None:
         return None, 'quota_unknown'
-    return (amounts, primary if primary is not None else max(pressures)), ''
+    if tightest[0] <= 0:
+        return None, 'limit_reached'
+    return tightest, ''
 
 
 def dispatch(store: Store, now=None):
@@ -59,7 +73,7 @@ def dispatch(store: Store, now=None):
         for job in db.execute("SELECT * FROM jobs WHERE state='queued' AND cancel=0 ORDER BY priority DESC,created,id").fetchall():
             options = json.loads(job['options'])
             if any(overlaps(job['cwd'], other['cwd']) and
-                   ('write' in (options['permission'],json.loads(other['options'])['permission'])) for other in active):
+                   (exclusive(options) or exclusive(json.loads(other['options']))) for other in active):
                 db.execute("UPDATE jobs SET reason='workspace_busy' WHERE id=?", (job['id'],))
                 continue
             candidates, reasons = [], []
@@ -71,27 +85,22 @@ def dispatch(store: Store, now=None):
                 if not free:
                     reasons.append('workers_busy' if any(worker['auth']=='ready' for worker in workers) else 'waiting_auth')
                     continue
-                reserved = {}
-                for row in db.execute('SELECT amounts FROM reservations WHERE cell_id=?', (cell['id'],)):
-                    for key,value in json.loads(row['amounts']).items():
-                        reserved[key] = reserved.get(key,0) + value
-                windows = json.loads(cell['windows'])
-                result, reason = capacity(cell, windows, reserved, job, now)
+                result, reason = admission(cell, json.loads(cell['windows']), options['model'], now)
                 if result is None:
                     reasons.append(reason)
                     continue
-                amounts, pressure = result
-                reset = min((window['reset'] for window in windows if window['reset'] is not None),default=float('inf'))
-                candidates.append((pressure, reset, cell['last_dispatch'],cell['id'],free[0]['id'],amounts))
+                slack, reset = result
+                candidates.append((slack, reset, cell['last_dispatch'], cell['id'], free[0]['id']))
             if not candidates:
                 db.execute('UPDATE jobs SET reason=? WHERE id=?', (reasons[0] if reasons else 'no_cells', job['id']))
                 continue
-            _,_,_,cell_id,worker_id,amounts = min(candidates, key=lambda item:item[:5])
+            best = max(candidate[0] for candidate in candidates)
+            tied = [candidate for candidate in candidates if candidate[0] >= best - TIE_POINTS]
+            _,_,_,cell_id,worker_id = min(tied, key=lambda item:item[1:4])
             ticket = uuid.uuid4().hex
             db.execute("UPDATE jobs SET state='starting',reason='',worker_id=?,cell_id=?,ticket=?,started=? WHERE id=?",
                        (worker_id,cell_id,ticket,now,job['id']))
             db.execute('UPDATE workers SET job_id=? WHERE id=?', (job['id'],worker_id))
-            db.execute('INSERT INTO reservations(job_id,cell_id,amounts) VALUES(?,?,?)', (job['id'],cell_id,json.dumps(amounts)))
             db.execute('UPDATE cells SET last_dispatch=? WHERE id=?', (now,cell_id))
             event(db, 'dispatched', job['id'])
             return dict(db.execute('SELECT * FROM jobs WHERE id=?', (job['id'],)).fetchone())

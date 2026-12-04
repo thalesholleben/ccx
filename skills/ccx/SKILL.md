@@ -62,10 +62,13 @@ fallback para outra conta se ela estiver indisponível. Confira antes se o ID ex
 o provedor é compatível, há perfil autenticado e a medição é recente. A mesma chave
 `--request-id` só pode ser reutilizada para conteúdo e opções idênticos.
 
-Use `--permission write` apenas quando a tarefa autorizar alterações. O padrão é
-leitura: Claude recebe Read/Glob/Grep, sem Bash; Codex usa sandbox read-only. Um
-teste que precisa executar shell pode exigir outro modo, dentro da autorização.
-Não mude modelo, esforço, permissão ou provedor para contornar uma recusa.
+Permissão: sem `--permission`, vale o `defaults.json` da instalação (raiz do
+estado, `~/.ccx/fleet/defaults.json`), que o operador pode ter definido como acesso
+total; confira em `references/local.md`. Sem o arquivo, o padrão público é leitura:
+Claude recebe Read/Glob/Grep, sem Bash; Codex usa sandbox read-only, e
+`--permission write` libera alterações quando a tarefa as autorizar. Valor explícito
+sempre vence o padrão. Não mude modelo, esforço, permissão ou provedor para
+contornar uma recusa.
 
 `run` inicia o serviço antes de enfileirar. `submit` só enfileira. Timeout do cliente
 **não cancela** a execução: guarde o ID e consulte/espere/cancele explicitamente.
@@ -82,28 +85,31 @@ independente, com um agente por vez. Vários workers da mesma conta compartilham
 Ilimitado significa ausência de teto numérico global/por conta, não infinitas
 credenciais, memória, cota ou processos no mesmo perfil.
 
-Fila, escolha de conta, reserva e ticket são atômicos em SQLite. Cada runner é
+Fila, escolha de conta e ticket são atômicos em SQLite. Cada runner é
 independente do painel e do serviço. Fechar a UI preserva execução; parar o serviço
 impede novos despachos e deixa runners vivos concluírem. Não há transferência
 automática de uma tarefa em andamento para outra conta.
 
-Pesos de sessão: Claude Pro 1, Max 5 5, Max 20 20; Codex Plus 1 e Pro 5.
-Codex Pro x20 não é oferecido nesta versão. Peso semanal padrão 1 e margem 10%.
-Custo padrão 15 pontos x1: reserva 15 / 3 / 0,75 pontos de sessão nos pesos x1 / x5 / x20,
-mas 15 pontos semanais com o peso semanal padrão. Percentual igual não significa
-capacidade igual, e semanal/modelo podem vetar a conta com muita folga de sessão.
+Não existe custo por tarefa. Uma conta recebe trabalho enquanto todas as janelas
+que valem para o job (5 h, semanal e a do modelo) estão abaixo de 100% menos a
+margem (padrão 10%); a margem absorve o trabalho que passa. Vence a mais folgada:
+folga é o limite menos o uso na janela mais apertada, em pontos da própria conta.
+Até 5 pontos de diferença é empate, e vence a que reseta primeiro. Todas no limite:
+a tarefa espera na fila com `limit_reached` e sai na medição seguinte com folga.
+Planos (Claude Pro, Max 5, Max 20; Codex Plus e Pro) não mudam a escolha.
 
-Limites, frescor, reservas e falhas: [references/internals.md](references/internals.md).
+Limites, frescor, folga e falhas: [references/internals.md](references/internals.md).
 
 ## 4. Estratégia de escolha
 
-- Deixe o escalonador distribuir tarefas comuns pela folga ponderada e reservas.
-- Para trabalho longo/caro, informe custo conservador com `--cost`; prefira células
-  com folga nas janelas aplicáveis e perfis livres. Max 20 não é garantia de cota semanal.
+- Deixe o escalonador escolher: ele já usa a conta mais folgada, inclusive em
+  trabalho longo. Não há estimativa de tarefa a informar.
+- Não passe `--cost`: foi removido. Chamador antigo é aceito, ignorado e avisado.
 - Restrinja com `--cell` para pedido explícito, canário ou configuração específica
   daquela conta. Não fixe um slot global para simular afinidade por tarefa.
 - Escritas concorrentes exigem pastas/worktrees independentes. Na mesma pasta ou
-  pastas sobrepostas, o CCX serializa quando houver escritor.
+  pastas sobrepostas, o CCX serializa quando houver tarefa exclusiva: todo escritor,
+  salvo `exclusive_writes: false` no `defaults.json`. `--exclusive` pede a trava.
 - Se a cota for desconhecida, vencida, bloqueada ou o login falhar, diagnostique;
   nunca interprete isso como 0% usado nem repita o prompt cegamente.
 

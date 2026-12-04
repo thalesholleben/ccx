@@ -4,7 +4,7 @@
 |---|---|
 | Tarefa comum, sem conta especificada | Provedor/modelo exigidos, seleção automática de célula |
 | Pedido explícito para conta X | Consulte `status --json` e use `--cell ID_DA_CONTA` com o campo `id`; indisponível significa aguardar/diagnosticar, não trocar escondido |
-| Tarefa longa ou cara | Custo conservador, folga de sessão e semanal, perfis livres; não usar só o percentual |
+| Tarefa longa ou cara | Seleção automática: vai para a conta mais folgada; não há custo a informar |
 | Várias alterações no mesmo repo | Worktrees independentes preparadas antes do despacho |
 | Várias leituras no mesmo repo | Podem coexistir se há perfis livres e capacidade |
 | Conta com 401/403 ou sem dados atuais | Login/diagnóstico; não interpretar como cota disponível |
@@ -15,9 +15,10 @@
 O label (`display_name`) serve para identificar a conta na tela; `--cell` aceita
 somente o ID interno, que permanece igual quando o nome é editado.
 
-Exemplo: com 50% de uso e margem 10%, Pro tem folga de sessão 0,40x, Max 5 tem
-2,00x e Max 20 tem 8,00x. Semanal e limites do modelo ainda podem eliminar qualquer
-uma delas. Reset próximo desempata candidatas, não substitui a verificação de cota.
+Exemplo com margem 10%: conta A com 50% na sessão e 20% na semana tem folga 40;
+conta B com 30% na sessão e 85% na semana tem folga 5. A vence, porque a janela mais
+apertada manda. Folgas a até 5 pontos empatam e o reset mais próximo desempata;
+o reset nunca dispensa a medição recente.
 
 Separar conta para tarefas pesadas é uma preferência por capacidade, não regra
 fixa de que toda revisão vai para Max 20. Modelo/esforço e requisitos da tarefa

@@ -35,7 +35,6 @@ def reconcile(store):
                         state = 'cancelled' if current['cancel'] else 'needs_attention'
                         db.execute('UPDATE jobs SET state=?,reason=?,finished=? WHERE id=?',
                                    (state,'operator_cancelled' if current['cancel'] else 'runner_lost',now,job['id']))
-                        db.execute('UPDATE reservations SET release_after=? WHERE job_id=?', (now+60,job['id']))
                         event(db,state,job['id'])
                     db.execute('UPDATE workers SET job_id=NULL,pid=NULL,marker=NULL WHERE job_id=?',(job['id'],))
             processes.remove_task(store.root,'job-'+job['id'])
@@ -106,7 +105,6 @@ def cycle(store):
                 changed=db.execute("UPDATE jobs SET state='failed',reason='runner_bootstrap_failed',finished=? WHERE id=? AND state='starting' AND pid IS NULL",
                                    (time.time(),job['id'])).rowcount
                 if changed:
-                    db.execute('DELETE FROM reservations WHERE job_id=?',(job['id'],))
                     event(db,'runner_bootstrap_failed',job['id'])
 
 
@@ -116,6 +114,9 @@ def serve(store):
         with store.transaction() as db:
             db.execute('UPDATE service SET pid=?,marker=?,heartbeat=?,job_flags=?',
                        (own['pid'],own['process_start'],time.time(),processes.job_flags()))
+            # Reservations are retired (schema 6); a service still on older code may
+            # have written some before it stopped. Nothing reads them any more.
+            db.execute('DELETE FROM reservations')
             event(db,'service_started')
         try:
             while True:

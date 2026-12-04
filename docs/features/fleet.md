@@ -4,7 +4,7 @@
 
 Cada célula representa uma conta e seu pool de limites. Cada worker tem uma home
 OAuth própria e aceita um CLI por vez. A fila escolhe a conta antes de iniciar o
-agente, com reserva atômica de capacidade em SQLite. O serviço, os runners e o
+agente, numa transação atômica em SQLite. O serviço, os runners e o
 painel são processos separados. Fechar o painel ou o cliente de espera preserva
 as tarefas. Parar o serviço interrompe novos despachos; runners vivos concluem.
 
@@ -20,8 +20,8 @@ login e inicie o serviço. O CLI oferece o mesmo fluxo:
 O cadastro pede apenas **nome, provedor e plano**. O nome é um label; o ID interno
 é único e gerado automaticamente. Em **Editar conta**, altere o nome e/ou plano
 sem trocar o ID, login, perfis ou vínculos de tarefas. Nos comandos abaixo,
-substitua `ID_DA_CONTA` pelo ID impresso no cadastro ou no status. Peso por sessão vem do plano,
-peso semanal começa em 1 e margem reservada em 10%. Esses parâmetros são internos
+substitua `ID_DA_CONTA` pelo ID impresso no cadastro ou no status. Peso por sessão vem do plano
+e a margem começa em 10%. Esses parâmetros são internos
 no painel. Alterar o plano recalcula o peso por sessão; editar só o nome preserva
 o peso atual. Não há teto numérico de
 agentes, global ou por conta; cota, perfis autenticados disponíveis e exclusão de
@@ -66,6 +66,10 @@ testes sintéticos. Conta Codex: `cell add "Nome visível" codex --plan custom -
 o comando imprime o ID para o login e o despacho. Os presets do Codex são
 `--plan plus` (x1, padrão) e `--plan pro` (x5). Pro x20 fica fora do catálogo desta
 versão. O CLI permite custom com peso explícito, sem inferir assinatura de uso zero.
+Conta ChatGPT no plano free (`chatgpt_plan_type` do id_token) não roda Codex, mas o
+endpoint de uso responde 0,0%, o que a faria parecer a mais livre da frota. O perfil fica
+bloqueado como login pendente, com o motivo `plan_sem_codex` na conta, e nunca entra no
+despacho; o login com essa conta também falha com o mesmo motivo. Entre com uma conta paga.
 
 ## Remover uma conta
 
@@ -107,8 +111,24 @@ Permissão padrão `read-only`: Claude só recebe Read/Glob/Grep em plan mode; C
 usa sandbox read-only. `write` usa acceptEdits no Claude e workspace-write no Codex.
 Não concede bypass. Uma ferramenta que exija aprovação não disponível pode falhar.
 Home de autenticação isolada não é isolamento de filesystem. Diretórios iguais,
-pais e filhos não recebem trabalhos concorrentes se um deles puder escrever.
-Leitores podem coexistir. Use worktrees previamente criadas para branches paralelas.
+pais e filhos não recebem trabalhos concorrentes se um deles for exclusivo; por
+padrão, toda tarefa `write` é exclusiva. Leitores podem coexistir. Use worktrees
+previamente criadas para branches paralelas.
+
+Padrões da instalação: `defaults.json` na raiz do estado (`~/.ccx/fleet/`) troca o
+que vale quando o chamador omite a opção. Valor explícito sempre vence.
+
+| Chave | Efeito |
+|---|---|
+| `permission` | `read-only` ou `write` para quem não passa `--permission` |
+| `cli_mode` | por provedor, o modo das tarefas `write` sem `--cli-mode` (ex.: Claude `bypassPermissions`, Codex `danger-full-access`) |
+| `exclusive_writes` | `false`: tarefa `write` não trava a pasta; `--exclusive` pede a trava por tarefa |
+| `link_skills` | liga cada pasta de `~/.claude/skills` (ou `skills_source`) no `skills/` do perfil Claude antes de cada tarefa; o CLI do Claude só lê skills de `CLAUDE_CONFIG_DIR` |
+| `profile_note` | texto anexado ao CLAUDE.md/AGENTS.md do perfil, regravado a cada tarefa |
+
+Chaves iniciadas por `_` são comentário. Sem o arquivo vale o padrão público acima;
+chave desconhecida ou valor inválido recusa o envio (`invalid_defaults`), para um
+erro de digitação não virar o comportamento oposto em silêncio.
 
 Integração executável para orquestradores:
 
@@ -121,31 +141,42 @@ prazo, aguardando confirmação. Integrações podem usar `fleet.client.execute`
 ferramentas e guardas do seu protocolo. A skill fornece um transporte opcional;
 runners precisam integrá-lo explicitamente. Não há interceptação automática da IDE.
 
-## Como a capacidade é calculada
+## Como a conta é escolhida
 
-| Plano Claude | Peso por sessão | Folga com 50% de uso e 10% de margem |
-|---|---:|---:|
-| Pro | 1 | 0,40 equivalente x1 |
-| Max 5 | 5 | 2,00 equivalentes x1 |
-| Max 20 | 20 | 8,00 equivalentes x1 |
+Não existe custo por tarefa nem reserva por job. Cada conta tem um **limite de
+admissão** de 100% menos a margem (padrão 10%, ou seja, 90%). Os últimos 10%
+existem para absorver o trabalho que passa: a frota não estima quanto uma tarefa
+vai gastar.
 
-Um job com `--cost 15` reserva 15 pontos na Pro, 3 na Max 5 e 0,75 na Max 20.
-O custo é estimativa do operador, não contagem de tokens. A janela semanal e os
-limites de modelo podem vetar o job. O peso semanal começa em **1**, separado do
-peso por sessão: configure `--weekly-weight` somente com evidência da sua conta.
-Com os padrões custo 15, margem 10 e peso semanal 1, um semanal acima de 75%
-segura novos jobs mesmo na Max 20. Essa proteção também pode limitar o paralelismo
-antes da janela por sessão. Calibre custo e peso semanal com medições reais.
-O serviço compara pressão da reserva sobre a folga ponderada e usa desempate por
-reset/próximo despacho. Não impõe limite de agentes: despacha enquanto existirem
-perfis livres e capacidade. Os antigos tetos de 8 globais e por conta foram
-removidos. O schema 3 preserva contas, jobs e reservas; mantém as colunas legadas
-`max_active` com valor 0 (sem teto), sem usá-las na decisão.
+1. **Admissão.** A conta recebe tarefa enquanto todas as janelas que valem para o
+   job (sessão de 5 h, semanal e, quando houver, a do modelo) estão abaixo do
+   limite. Conta abaixo do limite, com perfil livre, é usada. Continuam valendo:
+   medição desconhecida, com mais de 600 s ou com reset vencido pede nova leitura;
+   conta pausada ou sem login fica fora; valem a afinidade `--cell`, o provedor e
+   a exclusão por pasta.
+2. **Folga.** `folga = (100 - margem) - uso` na janela mais apertada que vale para
+   o job, em pontos percentuais da própria conta. O peso do plano não entra.
+3. **Escolha.** Vence a conta mais folgada. Contas a até **5 pontos** da mais
+   folgada contam como empate, e vence a que reseta primeiro (reset da janela que
+   limita; reset não informado conta como o mais distante). Persistindo o empate,
+   vence a que recebeu tarefa há mais tempo.
+4. **Todas no limite.** A tarefa fica na fila com o motivo `limit_reached`. O
+   serviço continua medindo as contas compatíveis a cada 240 s e despacha assim
+   que uma leitura mostrar folga.
 
-Reservas de tarefas ativas continuam inteiras mesmo quando uma medição já incluiu
-parte do uso. Reservas concluídas só saem depois de 60 segundos e uma nova leitura
-iniciada após esse prazo. Isso é conservador e pode segurar a fila temporariamente.
-Uma tendência recente de consumo também reduz a capacidade admitida.
+Exemplo com margem 10%: uma Pro com 10% na sessão e 20% na semana tem folga 70; uma
+Max 20 com 50% na sessão tem folga 40; a Pro vence. Uma conta com 46% (folga 44,
+reset em 3 h) e outra com 50% (folga 40, reset em 50 min) empatam; vence a segunda.
+
+`--cost` (CLI) e `cost=` (API) foram removidos. Chamadores antigos continuam
+funcionando: o valor é aceito, ignorado e gera um aviso curto. O schema 6 mantém a
+coluna `jobs.cost` com o histórico (0 nas tarefas novas) e esvazia a tabela de
+reservas, que fica só para runners ainda em código anterior. Um `--request-id`
+aceito antes continua reconhecido, com ou sem o custo antigo.
+
+Não há limite de agentes: o serviço despacha enquanto existirem perfis livres e
+contas abaixo do limite. Os antigos tetos de 8 globais e por conta foram removidos;
+o schema 3 mantém as colunas legadas `max_active` com valor 0, sem usá-las.
 
 O coletor usa GET de limites: 180 segundos em célula ativa, 240 em ociosa com fila
 compatível ou em erro. Sem fila nem tarefa ativa, contas autenticadas e não
@@ -168,7 +199,7 @@ de backoff. Não há nova tentativa automática da tarefa que falhou.
 
 `ccx-fleet.py status`, `ccx.py stats` e `ccx_codex.py status` mostram a frota
 compacta, com três contas por linha agrupadas por provedor. `--details` inclui
-perfis, reservas e tarefas; `--refresh` mede perfis ociosos. `--no-color` ou
+perfis, folga e tarefas; `--refresh` mede perfis ociosos. `--no-color` ou
 `NO_COLOR` removem cores, e `--json` fornece dados para integrações. Barras ficam
 amarelas em 70% e vermelhas em 90%. Ao lado do percentual aparece o tempo até
 o reset em horas: `reset 2.5h`. `reset n/d` indica horário não informado;
@@ -176,7 +207,7 @@ o reset em horas: `reset 2.5h`. `reset n/d` indica horário não informado;
 fica em `--details`.
 
 O painel abre em **Capacidade**, com indicadores slim e todas as contas em cards
-compactos, uso de sessão/semanal e folga estimada. Estado sem leitura nunca aparece
+compactos, uso de sessão/semanal e folga até o limite. Estado sem leitura nunca aparece
 como 0%. O botão **↻ Atualizar**, ao lado de **Adicionar conta**, consulta os limites
 em segundo plano e informa quantas contas receberam nova leitura. Usa as mesmas
 regras de `status --refresh`: preserva contas pausadas, perfis ocupados e o intervalo

@@ -53,6 +53,19 @@ def environment(provider, home, guards=None):
     return env
 
 
+# ChatGPT plan without Codex: the usage endpoint answers 0.0% (30-day window), so the
+# scheduler would see a free cell, yet no model runs there and the dispatch stalls
+# mid-job. Such a profile is blocked like a pending login, with its own reason.
+CODEX_PLANS_WITHOUT_CODEX = frozenset({'free'})
+
+
+def codex_plan(block):
+    claims = ccx_codex.jwt_claims(block.get('id_token') or '')
+    auth = claims.get('https://api.openai.com/auth')
+    plan = auth.get('chatgpt_plan_type') if isinstance(auth, dict) else None
+    return plan.lower() if isinstance(plan, str) else ''
+
+
 def _credentials(provider, home):
     path = home / ('.credentials.json' if provider == 'claude' else 'auth.json')
     data = ccx.read_json(path)
@@ -72,6 +85,8 @@ def _credentials(provider, home):
         expiry = ccx_codex.jwt_claims(access or '').get('exp')
     if not isinstance(access, str) or not access or not all(isinstance(p, str) and p for p in parts):
         raise AuthError('waiting_auth')
+    if provider == 'codex' and codex_plan(block) in CODEX_PLANS_WITHOUT_CODEX:
+        raise AuthError('plan_sem_codex')
     if expiry is None:
         raise AuthError('expiry_unknown')
     number(expiry, 1, 1e12)
@@ -129,7 +144,7 @@ def prepare_idle(store, worker_id):
 def auth_failure(db, worker_id, reason, now=None):
     """Apply to the failing worker, inside the caller's finish/poll transaction."""
     now=time.time() if now is None else now
-    permanent=reason in ('http_401','http_403','waiting_auth','identity_mismatch','expiry_unknown','invalid_credentials')
+    permanent=reason in ('http_401','http_403','waiting_auth','identity_mismatch','expiry_unknown','invalid_credentials','plan_sem_codex')
     db.execute('UPDATE workers SET auth=?,retry_after=? WHERE id=?',
                ('waiting_auth' if permanent else 'ready',0 if permanent else now+240,worker_id))
     cell_id=db.execute('SELECT cell_id FROM workers WHERE id=?',(worker_id,)).fetchone()[0]
@@ -254,17 +269,10 @@ def poll_cell(store, cell_id, now=None, *, idle_only=False):
             raise AuthError('identity_mismatch')
         windows = fetch(cell['provider'], auth)
         observed = time.time()
-        previous = {w['key']: w for w in json.loads(cell['windows'])}
-        for win in windows:
-            before = previous.get(win['key'])
-            delta = observed - cell['observed']
-            win['burn'] = max(0, (win['used'] - before['used']) / delta) if before and before['reset'] == win['reset'] and delta >= 30 else 0
         with store.transaction() as db:
             db.execute("UPDATE workers SET auth='ready',retry_after=0 WHERE id=?", (worker['id'],))
             db.execute("UPDATE cells SET windows=?,observed=?,next_poll=?,auth='ready',error='' WHERE id=?",
                        (json.dumps(windows), observed, observed + (180 if any(w['job_id'] for w in workers) else 240),cell_id))
-            # A GET initiated after settlement has elapsed absorbs completed reservations.
-            db.execute('DELETE FROM reservations WHERE cell_id=? AND release_after<=?', (cell_id, now))
     except Exception as exc:
         if isinstance(exc, urllib.error.HTTPError):
             reason = f'http_{exc.code}' if exc.code in (401,403,429) else 'http_error'
@@ -282,6 +290,75 @@ def poll_cell(store, cell_id, now=None, *, idle_only=False):
                 db.execute('UPDATE cells SET next_poll=?,error=? WHERE id=?',(now+240,reason,cell_id))
             if reason=='quota_invalid':
                 db.execute('UPDATE cells SET observed=0 WHERE id=?',(cell_id,))
+
+
+NOTE_MARK = '<!-- ccx: padroes da instalacao (defaults.json); bloco regravado a cada tarefa -->'
+
+
+def _is_link(path):
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _link_target(path):
+    target = os.readlink(path)
+    for prefix in ('\\\\?\\', '\\??\\'):
+        target = target.removeprefix(prefix)
+    return os.path.normcase(os.path.normpath(target))
+
+
+def _link(source, link):
+    if os.name == 'nt':
+        import _winapi
+        _winapi.CreateJunction(str(source), str(link))  # Junction: no admin or Developer Mode.
+    else:
+        os.symlink(source, link, target_is_directory=True)
+
+
+def _unlink(link):
+    if os.name == 'nt':
+        os.rmdir(link)  # Removes the reparse point itself, never the skill it points to.
+    else:
+        os.unlink(link)
+
+
+def link_skills(source, target):
+    """Liga cada pasta de `source` em `target` (junção no Windows).
+
+    O CLI do Claude lê skills só de <CLAUDE_CONFIG_DIR>/skills, então um perfil
+    isolado da frota nascia sem as skills do usuário. Só ligações são criadas,
+    trocadas ou removidas; pasta real (como a synced/ do próprio perfil) fica."""
+    source, target = Path(source), Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    wanted = {}
+    if source.is_dir():
+        for entry in source.iterdir():
+            if not entry.name.startswith('.') and entry.name != 'synced' and entry.is_dir():
+                wanted[entry.name] = entry
+    for entry in target.iterdir():
+        if _is_link(entry):
+            desired = wanted.get(entry.name)
+            if desired is None or _link_target(entry) != os.path.normcase(os.path.normpath(str(desired))):
+                _unlink(entry)
+    for name, entry in wanted.items():
+        link = target / name
+        if not _is_link(link) and not link.exists():
+            _link(entry, link)
+
+
+def sync_profile(provider, home, defaults):
+    """Aplica defaults.json ao perfil antes de cada tarefa. Caller holds worker_lock."""
+    instruction = Path(home) / ('CLAUDE.md' if provider == 'claude' else 'AGENTS.md')
+    if instruction.is_file():
+        current = instruction.read_text(encoding='utf-8')
+        base = current.split('\n' + NOTE_MARK, 1)[0].rstrip('\n') + '\n'
+        note = defaults.get('profile_note', '').strip()
+        wanted = base + ('\n' + NOTE_MARK + '\n' + note + '\n' if note else '')
+        if wanted != current:
+            temp = instruction.with_suffix('.tmp')
+            temp.write_text(wanted, encoding='utf-8')
+            os.replace(temp, instruction)
+    if provider == 'claude' and defaults.get('link_skills'):
+        link_skills(defaults.get('skills_source') or Path.home() / '.claude' / 'skills', Path(home) / 'skills')
 
 
 def command(provider, options, cwd, output, login=False):

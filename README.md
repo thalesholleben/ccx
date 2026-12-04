@@ -25,8 +25,8 @@
 
 CCX manages a local fleet of Claude Code and Codex accounts. Register a label,
 provider and plan, sign in through the official CLI, and let the scheduler choose
-an account for each task based on measured limits, plan weights and reserved
-capacity. The compact dashboard monitors the fleet; the execution service keeps
+an account for each task based on measured limits: the account with the most
+headroom gets the work. The compact dashboard monitors the fleet; the execution service keeps
 working when you close it.
 
 **The agent skill is part of the product.** Bundled with CCX and installable in
@@ -46,9 +46,11 @@ account data or credentials appear here.*
 
 ## Why CCX
 
-A Claude Pro account and a Max 20 account at 50% usage do not represent the same remaining
-capacity. CCX selects an account before starting each job, accounts for estimated
-cost and reserves capacity across session, weekly and model-specific limits.
+CCX selects an account before starting each job. An account takes work while
+every limit that applies (session, weekly and model-specific) is below 90% (100%
+minus a 10% reserve that absorbs overrun). The one with the most headroom wins;
+accounts within 5 points of it count as tied, and the earliest reset breaks the tie.
+There is no per-job cost estimate.
 
 - **One account, multiple isolated workers.** Every worker has its own authenticated
   profile. Accounts sharing an identity cannot be registered as independent pools.
@@ -60,7 +62,7 @@ cost and reserves capacity across session, weekly and model-specific limits.
   running. The Windows tray icon opens or hides the panel.
 - **No fixed agent cap.** Admission depends on quotas, free authenticated workers
   and workspace conflicts. One profile runs one agent at a time.
-- **Persistent queue and reservations.** SQLite transactions coordinate dispatch.
+- **Persistent queue.** SQLite transactions coordinate dispatch.
   Unknown usage blocks admission; ambiguous failures never replay a prompt blindly.
 - **An agent skill.** Commands, account selection, margins and operating strategies
   for Claude Code and Codex, with separate optional operator configuration.
@@ -101,6 +103,12 @@ selection. To authorize file changes, add `--permission write`. The default is
 read-only; Claude's read-only mode does not enable shell commands. Specify
 `--model` and `--effort` when required. See the [command reference](skills/ccx/references/commands.md).
 
+An installation may set its own defaults in `defaults.json` at the state root
+(`~/.ccx/fleet/defaults.json`): `permission`, `cli_mode` per provider,
+`exclusive_writes`, `link_skills` (link `~/.claude/skills` into each Claude worker
+profile) and `profile_note`. Explicit flags always win. Without the file, the
+public read-only default applies; an invalid file refuses the submission.
+
 ## Terminal at a glance
 
 `python ccx.py stats` and `python ccx-fleet.py status` show up to three accounts
@@ -113,25 +121,26 @@ passed and a new reading is needed. Use `--refresh` to update eligible idle prof
 
 ## Capacity and execution
 
-| Profile | Session weight | Default weekly weight | Default margin |
-| --- | ---: | ---: | ---: |
-| Claude Pro | 1 | 1 | 10% |
-| Claude Max 5 | 5 | 1 | 10% |
-| Claude Max 20 | 20 | 1 | 10% |
-| Codex Plus | 1 | 1 | 10% |
-| Codex Pro | 5 | 1 | 10% |
+| Profile | Plan weight | Default margin |
+| --- | ---: | ---: |
+| Claude Pro | 1 | 10% |
+| Claude Max 5 | 5 | 10% |
+| Claude Max 20 | 20 | 10% |
+| Codex Plus | 1 | 10% |
+| Codex Pro | 5 | 10% |
 
-These are scheduling profiles, not guaranteed token allowances. Codex Pro x20 is
-not offered in this version. Custom weights remain available through the CLI. Weekly weight remains
-conservative until calibrated with account evidence. The default task estimate is
-15 equivalent x1 points. Weekly/model limits can block an account with session
-capacity remaining. With the service running, authenticated, unpaused accounts
+Plan weights are capacity labels, not guaranteed token allowances, and they do not
+change the choice: headroom is measured in each account's own percent. Codex Pro x20
+is not offered in this version. Custom weights remain available through the CLI.
+An account is admitted while every applicable limit stays below 100% minus its
+margin; there is no per-task estimate, and a weekly or model limit at the threshold
+holds that account even with session room left. With the service running, authenticated, unpaused accounts
 refresh every 15 minutes even without fleet jobs, including when the panel is
 closed. Active jobs and eligible queued work use faster polling. Provider errors
 respect backoff. Admission still requires a reading no older than ten minutes.
 
 A cell identifies an account/quota pool. Workers hold independent OAuth homes.
-The scheduler reserves capacity and assigns a free worker; a separate runner
+The scheduler picks the account and assigns a free worker; a separate runner
 launches the official CLI. Two jobs cannot share the same profile. Concurrent
 writes require separate worktrees or non-overlapping directories.
 
@@ -151,8 +160,8 @@ account while preserving profile isolation and capacity checks.
 The skill teaches agents to:
 
 - Inspect account health and fresh quota measurements before dispatch.
-- Compare weighted headroom across plans, including weekly and model limits.
-- Respect margins, reserve estimated cost and use a free authenticated worker.
+- Let the scheduler pick the account with the most headroom, including weekly and model limits.
+- Respect the reserve and use a free authenticated worker; never estimate job cost.
 - Preserve permissions, model, effort and workspace isolation.
 - Follow jobs through completion, timeout or cancellation without duplicating work.
 

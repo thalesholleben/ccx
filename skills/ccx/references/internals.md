@@ -10,22 +10,20 @@ O scheduler, sob uma transação, verifica:
 1. Serviço admitindo, célula não pausada, identidade vinculada e provedor/modelo compatível.
 2. Perfil autenticado, ocioso, sem login/renovação concorrente e fora de backoff.
 3. Medição conhecida, idade entre 0 e 600s e nenhum reset aplicável expirado.
-4. Folga após uso, tendência de consumo, margem e todas as reservas aplicáveis.
+4. Todas as janelas aplicáveis abaixo do limite de admissão (100 - margem).
 5. Ausência de escrita concorrente na mesma pasta ou em ancestral/descendente.
 
-Fórmula por janela: custo reservado = custo x1 / peso da janela. Folga antes da
-nova reserva = 100 - uso projetado - margem - reservas existentes. Entre candidatas,
-escolhe menor pressão da reserva sobre a folga; desempata por reset e último despacho.
-O multiplicador de sessão não é aplicado automaticamente ao semanal/modelo.
+Não há custo por tarefa nem reserva por job. Folga da conta = (100 - margem) - uso
+na janela aplicável mais apertada, em pontos percentuais da própria conta; o peso
+do plano não entra. Conta com folga acima de zero e perfil livre é admitida. Entre
+candidatas vence a mais folgada; as que ficam a até 5 pontos dela empatam, e vence
+o reset mais próximo da janela que limita (nulo conta como o mais distante), depois
+o despacho mais antigo. A margem padrão de 10% absorve o trabalho que passa.
 
-Semanal padrão 1 + custo 15 + margem 10 significa que uso semanal acima de 75%
-impede esse despacho mesmo em Max 20. Ajuste de custo/pesos exige evidência, não
-serve para forçar passagem por uma cota sem capacidade. Reservas são estimativas,
-não garantia de tokens ou previsão exata do provedor.
-
-Reservas de jobs concluídos ficam retidas por ao menos 60s e até uma medição nova
-iniciada depois desse prazo. Reservas ativas continuam inteiras, mesmo se parte do
-consumo já apareceu no uso. A política é deliberadamente conservadora.
+Todas no limite: a tarefa fica `queued` com o motivo `limit_reached`, e a fila
+continua medindo as contas compatíveis até uma leitura mostrar folga. `--cost` e
+`cost=` são aceitos, ignorados e avisados. O schema 6 guarda `jobs.cost` como
+histórico e esvazia a tabela de reservas, mantida só por compatibilidade.
 
 Coleta: a cada 180s em conta ativa, 240s em conta ociosa com fila compatível/erro.
 Sem fila ou tarefas ativas, mede contas autenticadas e não pausadas a cada 900s,

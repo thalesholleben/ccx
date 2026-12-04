@@ -8,6 +8,7 @@ import tkinter.font as tkfont
 from tkinter import ttk
 
 from . import terminal
+from .scheduler import headroom
 
 BG, NAV, CARD, RAISED = '#0c1013', '#101619', '#151d22', '#1d2930'
 TEXT, MUTED, ACCENT, LINE = '#edf4f1', '#a0b0b7', '#7ae4c6', '#263239'
@@ -87,20 +88,13 @@ class Capacity(tk.Canvas):
                 label(self,left+bar_width,y+65,f"{window['used']:.0f}%" if window else 'n/d',font=(self.owner.mono,10),anchor='ne',tags=tag)
                 rounded(self,left,y+91,bar_width,5,2,fill=RAISED,outline='',tags=tag)
                 if not window: continue
-                used=window['used']; reserved=cell['reserved'].get(window['key'],0)
+                used=window['used']
                 if used:
                     rounded(self,left,y+91,max(2,bar_width*used/100),5,2,fill=BAD if used>=90 else WARN if used>=70 else ACCENT,outline='',tags=tag)
-                if reserved:
-                    start=left+bar_width*used/100
-                    amount=bar_width*min(reserved,100-used)/100
-                    if amount>0: rounded(self,start,y+91,amount,5,2,fill=WARN,outline='',tags=tag)
             self.create_line(x+16,y+111,x+card_width-16,y+111,fill=LINE,tags=tag)
-            reference=main or weekly
-            free=None
-            if reference and not stale:
-                factor=cell['weight'] if main else cell['weekly_weight']
-                free=max(0,100-reference['used']-cell['reserved'].get(reference['key'],0)-cell['reserve'])*factor/100
-            label(self,x+16,y+125,f'Folga {free:.2f}x' if free is not None else 'Folga não disponível',font=('Segoe UI',9),fill=ACCENT if free is not None else MUTED,tags=tag)
+            tight=None if stale else headroom(cell,known,'')
+            text,color=('Folga não disponível',MUTED) if tight is None else ('No limite',WARN) if tight[0]<=0 else (f'Folga {tight[0]:.0f} pp',ACCENT)
+            label(self,x+16,y+125,text,font=('Segoe UI',9),fill=color,tags=tag)
             label(self,x+card_width-16,y+125,f"{cell['active']} agentes  ›",font=('Segoe UI',9),anchor='ne',tags=tag)
             self.tag_bind(tag,'<Button-1>',lambda _,key=cell['id']:self.owner.open_account(key))
 
@@ -253,8 +247,7 @@ class Shell:
         legend=ttk.Frame(parent)
         legend.pack(fill='x',pady=(10,0))
         ttk.Label(legend,text='●  Uso medido',foreground=ACCENT).pack(side='left')
-        ttk.Label(legend,text='●  Reservas',foreground=WARN).pack(side='left',padx=18)
-        ttk.Label(legend,text='Folga estimada em x1 · limites semanais se aplicam',style='Muted.TLabel').pack(side='right')
+        ttk.Label(legend,text='Folga: pontos até o limite de admissão (100% − margem), na janela mais apertada',style='Muted.TLabel').pack(side='right')
 
     def draw_metrics(self):
         if not hasattr(self,'snapshot'): return
@@ -279,7 +272,7 @@ class Shell:
     def build_accounts(self,parent):
         self.heading(parent,'Contas da frota','Cada conta tem sua própria capacidade. Perfis da mesma conta compartilham os limites.',('＋ Adicionar conta',self.add_cell))
         self.cells=self.table(parent,[('provider','PROVEDOR',85),('plan','PLANO / PESO',110),('state','ESTADO',130),
-                                     ('quota','USO MEDIDO',195),('reserved','RESERVAS',110),('load','AGENTES',85),('age','LEITURA',95)],9)
+                                     ('quota','USO MEDIDO',195),('slack','FOLGA',110),('load','AGENTES',85),('age','LEITURA',95)],9)
         self.cells.bind('<<TreeviewSelect>>',lambda _:self.detail())
         toolbar=ttk.Frame(parent)
         toolbar.pack(fill='x',pady=18)

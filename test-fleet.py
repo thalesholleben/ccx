@@ -70,12 +70,15 @@ class FleetTests(unittest.TestCase):
         self.store.bind(worker,'identity-'+name)
         for _ in range(workers-1):
             self.store.bind(self.store.add_worker(name),'identity-'+name)
+        self.usage(name,weekly=weekly)
+        return worker
+
+    def usage(self,name,session=50,weekly=0,session_reset=18000,weekly_reset=604800):
         now=time.time()
-        windows=[{'key':'five_hour','used':50,'reset':now+18000,'seconds':18000},
-                 {'key':'seven_day','used':weekly,'reset':now+604800,'seconds':604800}]
+        windows=[{'key':'five_hour','used':session,'reset':now+session_reset,'seconds':18000},
+                 {'key':'seven_day','used':weekly,'reset':now+weekly_reset,'seconds':604800}]
         with self.store.transaction() as db:
             db.execute('UPDATE cells SET windows=?,observed=?,next_poll=? WHERE id=?',(json.dumps(windows),now,now+600,name))
-        return worker
 
     def submit(self,**changes):
         values={'provider':'claude','prompt':'Teste','cwd':str(self.base),'model':'claude-opus-5-5'}
@@ -90,21 +93,79 @@ class FleetTests(unittest.TestCase):
         with patch('fleet.processes.launch',side_effect=lambda root,purpose,args:original(root,purpose,args,entry=FIXTURE)):
             return service.start(self.store)
 
-    def test_weight_and_weekly_veto(self):
-        for name,weight in [('pro',1),('max5',5),('max20',20)]:
-            self.cell(name,weight)
-        job=self.submit()
-        selected=scheduler.dispatch(self.store)
-        self.assertEqual(selected['cell_id'],'max20')
-        reservation=json.loads(self.store.one('SELECT amounts FROM reservations WHERE job_id=?',(job,))['amounts'])
-        self.assertEqual(reservation['five_hour'],.75)
-        self.assertEqual(reservation['seven_day'],15)
-        # Weekly is NOT multiplied by the per-session plan weight.
-        cell=self.store.one("SELECT * FROM cells WHERE id='max20'")
-        windows=json.loads(cell['windows']); windows[1]['used']=90
-        self.assertEqual(scheduler.capacity(cell,windows,{},selected,time.time())[1],'draining')
+    def test_most_slack_wins_in_the_accounts_own_percent(self):
+        self.cell('max20',20); self.cell('pro',1,workers=2)
+        self.usage('pro',session=10,weekly=20)  # Folga 70 contra 40 da Max 20: o peso do plano não decide.
+        self.submit()
+        self.assertEqual(scheduler.dispatch(self.store)['cell_id'],'pro')
+        self.assertFalse(self.store.rows('SELECT * FROM reservations'))
+        self.usage('pro',session=10,weekly=75)  # A janela mais apertada manda: semanal com folga 15.
+        self.submit()
+        self.assertEqual(scheduler.dispatch(self.store)['cell_id'],'max20')
 
-    def test_atomic_multiprocess_reservations(self):
+    def test_tie_within_five_points_goes_to_the_earliest_reset(self):
+        self.cell('soon',workers=2); self.cell('later',workers=2)
+        self.usage('soon',session=50,session_reset=3000)     # Folga 40, reset em 50 min.
+        self.usage('later',session=46,session_reset=10000)   # Folga 44, reset em 2,8 h.
+        self.submit()
+        self.assertEqual(scheduler.dispatch(self.store)['cell_id'],'soon')
+        self.usage('later',session=44,session_reset=10000)   # Folga 46: 6 pontos, fora da tolerância.
+        self.submit()
+        self.assertEqual(scheduler.dispatch(self.store)['cell_id'],'later')
+        self.assertEqual(scheduler.TIE_POINTS,5)
+
+    def test_account_below_the_limit_with_a_free_worker_is_used(self):
+        self.cell('max20',20)
+        with self.store.transaction() as db: db.execute('UPDATE cells SET weekly_weight=1.5')
+        for weekly in (85,89.5):  # Antes, um --cost 60 queria 40% da semana e travava aqui.
+            self.usage('max20',session=0,weekly=weekly)
+            with self.assertWarns(FutureWarning): job=self.submit(cost=60)
+            self.assertEqual(scheduler.dispatch(self.store)['id'],job)
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET state='completed' WHERE id=?",(job,))
+                db.execute('UPDATE workers SET job_id=NULL')
+        self.assertEqual(self.store.one('SELECT cost FROM jobs WHERE id=?',(job,))['cost'],0)
+        self.assertFalse(self.store.rows('SELECT * FROM reservations'))
+
+    def test_all_accounts_at_the_limit_wait_with_a_clear_reason(self):
+        worker=self.cell('full'); self.auth(worker,expired=False); self.cell('fuller')
+        self.usage('full',weekly=90); self.usage('fuller',session=96)
+        job=self.submit()
+        self.assertIsNone(scheduler.dispatch(self.store))
+        self.assertEqual(self.store.one('SELECT state,reason FROM jobs WHERE id=?',(job,)),{'state':'queued','reason':'limit_reached'})
+        with self.store.transaction() as db: db.execute('UPDATE cells SET next_poll=0')
+        self.assertIn('full',service.poll_targets(self.store))  # The queue keeps measuring the account.
+        raw={'five_hour':{'utilization':20,'resets_at':time.time()+18000},'seven_day':{'utilization':60,'resets_at':time.time()+86400}}
+        with patch('ccx.http_json',return_value=raw): providers.poll_cell(self.store,'full')
+        self.assertEqual(scheduler.dispatch(self.store)['id'],job)
+
+    def test_legacy_cost_is_accepted_and_ignored(self):
+        from fleet.cli import main
+        from fleet.store import fingerprint
+        self.cell()
+        prompt=self.base/'tarefa.md'; prompt.write_text('Teste',encoding='utf-8')
+        argv=['--root',str(self.store.root),'submit','claude','--prompt-file',str(prompt),'--cwd',str(self.base),'--model','claude-opus-5-5']
+        with contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(argv+['--cost','60','--request-id','cli-legacy']),0)
+        self.assertIn('--cost foi removido',err.getvalue())
+        job=out.getvalue().strip()
+        with contextlib.redirect_stdout(io.StringIO()) as again,contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(argv+['--request-id','cli-legacy']),0)
+        self.assertEqual(again.getvalue().strip(),job)  # Same request without --cost: same job.
+        # Jobs accepted before schema 6 hashed their cost (CLI float, API int) into the fingerprint.
+        for cost,stored in ((60.0,60),(15,15)):
+            legacy=self.submit(request_id=f'old-{stored}')
+            options=json.loads(self.store.one('SELECT options FROM jobs WHERE id=?',(legacy,))['options'])
+            with self.store.transaction() as db:
+                db.execute('UPDATE jobs SET cost=?,fingerprint=? WHERE id=?',
+                           (stored,fingerprint('claude','Teste',canonical(self.base),options,cost,0,''),legacy))
+            self.assertEqual(self.submit(request_id=f'old-{stored}'),legacy)
+            with self.assertWarns(FutureWarning):
+                self.assertEqual(self.submit(request_id=f'old-{stored}',cost=cost),legacy)
+            with self.assertRaisesRegex(ValueError,'request_id_conflict'):
+                self.submit(request_id=f'old-{stored}',prompt='Outro')
+
+    def test_atomic_multiprocess_dispatch(self):
         self.cell(workers=8)
         for _ in range(12): self.submit()
         commands=[[sys.executable,str(FIXTURE),'--root',str(self.store.root),'dispatch'] for _ in range(12)]
@@ -112,8 +173,8 @@ class FleetTests(unittest.TestCase):
             results=list(pool.map(lambda cmd:subprocess.run(cmd,capture_output=True,timeout=20),commands))
         self.assertTrue(all(r.returncode==0 for r in results))
         started=self.store.rows("SELECT * FROM jobs WHERE state='starting'")
-        self.assertEqual(len(started),2) # 40pp available; 3 * 15 would overbook.
-        self.assertEqual(len({j['worker_id'] for j in started}),2)
+        self.assertEqual(len(started),8)  # Every free profile, each one exactly once.
+        self.assertEqual(len({j['worker_id'] for j in started}),8)
 
     def test_writer_overlap_and_reader_coexistence(self):
         self.cell(weight=20,workers=4)
@@ -143,7 +204,6 @@ class FleetTests(unittest.TestCase):
         first=self.submit(request_id='abc')
         self.assertEqual(first,self.submit(request_id='abc'))
         with self.assertRaises(ValueError): self.submit(prompt='Other',request_id='abc')
-        with self.assertRaises(ValueError): self.submit(cost=float('nan'))
         with self.assertRaises(ValueError): self.submit(guards={'OPENAI_API_KEY':'bad'})
         with self.assertRaises(ValueError): self.submit(allowed_tools=['Bash'])
         with self.assertRaises(ValueError): self.submit(provider='codex',effort='max')
@@ -173,31 +233,33 @@ class FleetTests(unittest.TestCase):
 
     def test_schema_two_migration_preserves_work_and_removes_caps(self):
         worker=self.cell(weight=5)
-        job=self.submit(cost=1)
+        job=self.submit()
         scheduler.dispatch(self.store)
-        reservation=self.store.one('SELECT * FROM reservations WHERE job_id=?',(job,))
         with self.store.transaction() as db:
+            # A reservation left by the old cost model must not survive the upgrade.
+            db.execute('INSERT INTO reservations(job_id,cell_id,amounts) VALUES(?,?,?)',(job,'test',json.dumps({'seven_day':40})))
+            db.execute('UPDATE jobs SET cost=60 WHERE id=?',(job,))
             db.execute("UPDATE cells SET max_active=2,plan='legacy-tier'")
             db.execute('UPDATE service SET max_active=8')
             db.execute('PRAGMA user_version=2')
         migrated=Store(self.store.root)
         self.assertEqual(migrated.worker(worker)['job_id'],job)
-        self.assertEqual(migrated.one('SELECT * FROM reservations WHERE job_id=?',(job,)),reservation)
+        self.assertFalse(migrated.rows('SELECT * FROM reservations'))
+        self.assertEqual(migrated.one('SELECT cost FROM jobs WHERE id=?',(job,))['cost'],60)  # History kept.
         self.assertEqual(migrated.one('SELECT * FROM cells')['weight'],5)
         self.assertEqual(migrated.one('SELECT plan FROM cells')['plan'],'custom')
         self.assertEqual(migrated.one('SELECT max_active FROM cells')['max_active'],0)
         self.assertEqual(migrated.one('SELECT max_active FROM service')['max_active'],0)
         with migrated.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],5)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],6)
 
     def test_label_migration_and_edit_preserve_auth_jobs_and_identity(self):
         worker=self.cell(weight=5);self.auth(worker)
         home=self.store.home(worker)
         credential=(home/'.credentials.json').read_bytes()
-        job=self.submit(cost=1);scheduler.dispatch(self.store)
+        job=self.submit();scheduler.dispatch(self.store)
         before_worker=self.store.worker(worker)
         before_job=self.store.one('SELECT * FROM jobs WHERE id=?',(job,))
-        before_reservation=self.store.one('SELECT * FROM reservations WHERE job_id=?',(job,))
         with self.store.transaction() as db:
             db.execute('DROP INDEX cells_display_name')
             db.execute('ALTER TABLE cells DROP COLUMN display_name')
@@ -208,7 +270,6 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(migrated.snapshot()['cells'][0]['display_name'],'Cliente correto')
         self.assertEqual(migrated.worker(worker),before_worker)
         self.assertEqual(migrated.one('SELECT * FROM jobs WHERE id=?',(job,)),before_job)
-        self.assertEqual(migrated.one('SELECT * FROM reservations WHERE job_id=?',(job,)),before_reservation)
         self.assertEqual((migrated.home(worker)/'.credentials.json').read_bytes(),credential)
         self.assertEqual(migrated.one('SELECT weight FROM cells')['weight'],5)
         for invalid in ('','   ','bad\nlabel','x'*49):
@@ -382,28 +443,26 @@ class FleetTests(unittest.TestCase):
 
     def test_no_numeric_cap_and_exclusive_profiles_remain(self):
         self.cell(workers=70)
-        for _ in range(71): self.submit(cost=.1)
+        for _ in range(71): self.submit()
         started=[scheduler.dispatch(self.store) for _ in range(70)]
         self.assertTrue(all(started))
         self.assertEqual(len({job['worker_id'] for job in started}),70)
         self.assertIsNone(scheduler.dispatch(self.store)) # All 70 distinct profiles occupied.
         self.assertEqual(self.store.one("SELECT reason FROM jobs WHERE state='queued'")['reason'],'workers_busy')
-        amounts=[json.loads(row['amounts']) for row in self.store.rows('SELECT amounts FROM reservations')]
-        self.assertAlmostEqual(sum(amount['five_hour'] for amount in amounts),7)
 
     def test_unknown_stale_expired_and_model_scope(self):
         self.cell()
-        job=self.store.one('SELECT * FROM jobs WHERE id=?',(self.submit(),))
+        model='claude-opus-5-5'
         cell=self.store.one('SELECT * FROM cells')
         windows=json.loads(cell['windows'])
         windows.append({'key':'sonnet','used':100,'reset':time.time()+900,'seconds':604800,'model':'sonnet'})
-        self.assertIsNotNone(scheduler.capacity(cell,windows,{},job,time.time())[0])
+        self.assertIsNotNone(scheduler.admission(cell,windows,model,time.time())[0])
         windows[-1]['model']='opus'
-        self.assertIsNone(scheduler.capacity(cell,windows,{},job,time.time())[0])
-        self.assertIsNone(scheduler.capacity(cell,[],{},job,time.time())[0])
-        self.assertIsNone(scheduler.capacity(cell,windows,{},job,time.time()+601)[0])
+        self.assertEqual(scheduler.admission(cell,windows,model,time.time())[1],'limit_reached')
+        self.assertEqual(scheduler.admission(cell,[],model,time.time())[1],'quota_stale')
+        self.assertEqual(scheduler.admission(cell,windows,model,time.time()+601)[1],'quota_stale')
         windows[0]['reset']=time.time()-1
-        self.assertEqual(scheduler.capacity(cell,windows[:2],{},job,time.time())[1],'awaiting_reset_measurement')
+        self.assertEqual(scheduler.admission(cell,windows[:2],model,time.time())[1],'awaiting_reset_measurement')
 
     def test_usage_strict_validation(self):
         raw={'five_hour':{'utilization':50,'resets_at':'2027-01-01T00:00:00Z'}}
@@ -478,13 +537,11 @@ class FleetTests(unittest.TestCase):
             providers.poll_cell(self.store,'test')
         selected=scheduler.dispatch(self.store)
         self.assertIsNotNone(selected)
-        with self.store.transaction() as db:
-            db.execute('UPDATE reservations SET release_after=?',(time.time()-1,))
+        measured=self.store.one('SELECT windows,observed FROM cells')
         with patch('ccx.http_json',side_effect=HTTPError('synthetic',429,'rate',{},None)):
             providers.poll_cell(self.store,'test')
-        self.assertEqual(len(self.store.rows('SELECT * FROM reservations')),1)
-        with patch('ccx.http_json',return_value=raw): providers.poll_cell(self.store,'test')
-        self.assertEqual(len(self.store.rows('SELECT * FROM reservations')),0)
+        self.assertEqual(self.store.one('SELECT windows,observed FROM cells'),measured)  # 429 never reads as 0%.
+        self.assertEqual(self.store.one('SELECT error FROM cells')['error'],'http_429')
         with patch('ccx.http_json',side_effect=HTTPError('synthetic',401,'auth',{},None)):
             providers.poll_cell(self.store,'test')
         self.assertEqual(self.store.one('SELECT auth FROM cells')['auth'],'waiting_auth')
@@ -506,6 +563,34 @@ class FleetTests(unittest.TestCase):
         with self.store.worker_lock(worker),patch('ccx.http_json',return_value={}):
             with self.assertRaises(providers.AuthError): providers.prepare_idle(self.store,worker)
         self.assertEqual(ccx.read_json(home/'auth.json'),data)
+
+    def test_codex_free_plan_never_enters_dispatch(self):
+        """Backlog #572: a free ChatGPT plan reports 0.0% usage and runs no model."""
+        worker=self.store.add_cell('codex-cell','codex')
+        home=self.store.home(worker)
+        def jwt(data):
+            return 'synthetic.'+base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip('=')+'.signature'
+        def write(plan):
+            ccx.write_json(home/'auth.json',{'tokens':{'account_id':'synthetic-account','access_token':jwt({'exp':time.time()+3600}),
+                'refresh_token':'synthetic-refresh','id_token':jwt({'https://api.openai.com/auth':
+                {'chatgpt_account_id':'synthetic-account','chatgpt_plan_type':plan}})}})
+        write('plus')
+        self.store.bind(worker,providers.credentials('codex',home)[5])
+        write('free')
+        with self.assertRaises(providers.AuthError) as raised:
+            providers.credentials('codex',home)
+        self.assertEqual(str(raised.exception),'plan_sem_codex')
+        usage={'rate_limit':{'primary_window':{'used_percent':0,'reset_after_seconds':3600,'limit_window_seconds':2592000}}}
+        with patch('ccx.http_json',return_value=usage) as http:
+            providers.poll_cell(self.store,'codex-cell')
+        http.assert_not_called()
+        cell=self.store.one('SELECT auth,error FROM cells WHERE id=?',('codex-cell',))
+        self.assertEqual((cell['auth'],cell['error']),('waiting_auth','plan_sem_codex'))
+        self.assertEqual(self.store.one('SELECT auth FROM workers WHERE id=?',(worker,))['auth'],'waiting_auth')
+        self.submit(provider='codex',model='gpt-6-sol')
+        self.assertIsNone(scheduler.dispatch(self.store))
+        write('pro')
+        self.assertEqual(providers.credentials('codex',home)[5],self.store.worker(worker)['identity'])
 
     def test_failed_refresh_holds_queue_and_dead_grant_not_retried(self):
         worker=self.cell(); self.auth(worker)
@@ -935,6 +1020,98 @@ class FleetTests(unittest.TestCase):
             parsed=module.ler_claude(cfg)
         self.assertEqual(parsed,{'5h':50,'7d':0,'motivo':''})
         self.assertEqual(query.call_args.args[0][-3:],['status','--refresh','--json'])
+
+    def defaults(self,data):
+        (self.store.root/'defaults.json').write_text(json.dumps(data) if not isinstance(data,str) else data,encoding='utf-8')
+
+    def argv(self,job):
+        options=json.loads(self.store.one('SELECT options FROM jobs WHERE id=?',(job,))['options'])
+        provider=self.store.one('SELECT provider FROM jobs WHERE id=?',(job,))['provider']
+        with patch('fleet.providers.executable',return_value='native.exe'):
+            return options,providers.command(provider,options,str(self.base),self.base/'out.txt')
+
+    def test_local_defaults_give_full_access_without_serializing(self):
+        options,args=self.argv(self.submit())
+        self.assertEqual(options['permission'],'read-only')  # No defaults.json: public default.
+        self.assertIn('Read,Glob,Grep',args)
+        self.defaults({'_nota':'comentario','permission':'write','exclusive_writes':False,
+                       'cli_mode':{'claude':'bypassPermissions','codex':'danger-full-access'}})
+        options,args=self.argv(self.submit())
+        self.assertEqual((options['permission'],options['cli_mode'],options['exclusive']),('write','bypassPermissions',False))
+        self.assertEqual(args[args.index('--permission-mode')+1],'bypassPermissions')
+        self.assertNotIn('--tools',args)
+        options,args=self.argv(self.submit(provider='codex',model='gpt-6-sol'))
+        self.assertEqual(args[args.index('-s')+1],'danger-full-access')
+        options,args=self.argv(self.submit(permission='read-only'))  # Explicit choice wins.
+        self.assertEqual((options['permission'],options.get('cli_mode')),('read-only',None))
+        self.assertIn('Read,Glob,Grep',args)
+        options,_=self.argv(self.submit(permission='write',cli_mode='acceptEdits'))
+        self.assertEqual(options['cli_mode'],'acceptEdits')
+        self.cell(weight=20,workers=4)
+        with self.store.transaction() as db:db.execute("UPDATE jobs SET state='cancelled'")
+        nested=self.base/'nested'; nested.mkdir()
+        first,second=self.submit(),self.submit(cwd=str(nested))
+        self.assertEqual(scheduler.dispatch(self.store)['id'],first)
+        self.assertEqual(scheduler.dispatch(self.store)['id'],second)  # Full access, still parallel.
+        alone=self.submit(exclusive=True)
+        self.assertIsNone(scheduler.dispatch(self.store))
+        self.assertEqual(self.store.one('SELECT reason FROM jobs WHERE id=?',(alone,))['reason'],'workspace_busy')
+
+    def test_invalid_local_defaults_refuse_instead_of_falling_back(self):
+        for data in ['{not json',[1],{'permission':'admin'},{'cli_mode':{'claude':'danger-full-access'}},
+                     {'cli_mode':{'grok':'bypassPermissions'}},{'link_skills':'yes'},{'permision':'write'},
+                     {'profile_note':'x'*4001}]:
+            self.defaults(data)
+            with self.assertRaisesRegex(ValueError,'invalid_defaults'):self.submit()
+        self.defaults({'permission':'write','exclusive_writes':True})
+        options,args=self.argv(self.submit())
+        self.assertNotIn('exclusive',options)  # Same meaning as the old writer rule.
+        self.assertEqual(args[args.index('--permission-mode')+1],'acceptEdits')
+
+    def test_profile_sync_links_skills_and_rewrites_note(self):
+        source=self.base/'skills-source'; home=self.base/'profile'; outside=self.base/'outside'
+        for name in ('alpha','beta','_shared','.trash','synced'):
+            (source/name).mkdir(parents=True); (source/name/'SKILL.md').write_text(name,encoding='utf-8')
+        (source/'POLITICA.md').write_text('arquivo solto',encoding='utf-8')
+        (home/'skills'/'synced').mkdir(parents=True); (home/'skills'/'synced'/'own.txt').write_text('perfil',encoding='utf-8')
+        outside.mkdir(); (outside/'keep.txt').write_text('fora',encoding='utf-8')
+        providers._link(outside,home/'skills'/'gone')
+        providers._link(outside,home/'skills'/'alpha')  # Wrong target is replaced.
+        (home/'CLAUDE.md').write_text('Base do perfil.\n',encoding='utf-8')
+        defaults={'link_skills':True,'skills_source':str(source),'profile_note':'Acesso total.'}
+        providers.sync_profile('claude',home,defaults)
+        links=sorted(entry.name for entry in (home/'skills').iterdir() if providers._is_link(entry))
+        self.assertEqual(links,['_shared','alpha','beta'])
+        self.assertEqual((home/'skills'/'alpha'/'SKILL.md').read_text(encoding='utf-8'),'alpha')
+        self.assertEqual((home/'skills'/'synced'/'own.txt').read_text(encoding='utf-8'),'perfil')
+        self.assertEqual((outside/'keep.txt').read_text(encoding='utf-8'),'fora')
+        self.assertIn('Acesso total.',(home/'CLAUDE.md').read_text(encoding='utf-8'))
+        shutil.rmtree(source/'beta')
+        providers.sync_profile('claude',home,{**defaults,'profile_note':'Nota nova.'})
+        self.assertFalse(os.path.lexists(home/'skills'/'beta'))
+        text=(home/'CLAUDE.md').read_text(encoding='utf-8')
+        self.assertEqual((text.count(providers.NOTE_MARK),'Acesso total.' in text,'Nota nova.' in text),(1,False,True))
+        providers.sync_profile('claude',home,{})
+        self.assertEqual((home/'CLAUDE.md').read_text(encoding='utf-8'),'Base do perfil.\n')
+        self.assertTrue((home/'skills'/'alpha').exists())  # Without link_skills, links stay as they are.
+        codex=self.base/'codex-profile'; codex.mkdir()
+        providers.sync_profile('codex',codex,defaults)
+        self.assertFalse((codex/'skills').exists())  # Codex reads ~/.agents/skills itself.
+
+    def test_runner_syncs_profile_before_cli(self):
+        source=self.base/'skills-source'; (source/'alpha').mkdir(parents=True)
+        (source/'alpha'/'SKILL.md').write_text('alpha',encoding='utf-8')
+        self.defaults({'permission':'write','exclusive_writes':False,'link_skills':True,'skills_source':str(source),
+                       'cli_mode':{'claude':'bypassPermissions'},'profile_note':'Acesso total.'})
+        worker=self.cell()
+        record=self.base/'synced.json'
+        job=self.submit(prompt=json.dumps({'record':str(record)}))
+        self.launch(scheduler.dispatch(self.store))
+        eventually(lambda:self.store.one('SELECT state FROM jobs WHERE id=?',(job,))['state']=='completed')
+        home=Path(json.loads(record.read_text())['home'])
+        self.assertEqual(home,self.store.home(worker))
+        self.assertEqual((home/'skills'/'alpha'/'SKILL.md').read_text(encoding='utf-8'),'alpha')
+        self.assertIn('Acesso total.',(home/'CLAUDE.md').read_text(encoding='utf-8'))
 
 
 if __name__=='__main__':

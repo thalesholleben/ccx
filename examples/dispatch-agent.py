@@ -18,7 +18,8 @@ def main():
     parser.add_argument('--prompt-file',required=True,type=Path)
     parser.add_argument('--model',required=True)
     parser.add_argument('--effort',default='high')
-    parser.add_argument('--permission',choices=('read-only','write'),default='read-only')
+    parser.add_argument('--permission',choices=('read-only','write'),
+                        help='padrao: defaults.json da instalacao; sem ele, read-only')
     parser.add_argument('--timeout',type=float,default=3600)
     args=parser.parse_args()
     store=Store()

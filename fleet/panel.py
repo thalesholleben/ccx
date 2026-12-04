@@ -9,6 +9,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from . import providers, service, terminal
+from .scheduler import headroom
 from .presentation import Shell, BG
 from .store import plans, PLAN_WEIGHTS
 STATE = {'ready':'Autenticada','waiting_auth':'Login pendente','expired_refreshable':'Renovação pendente','queued':'Na fila','starting':'Iniciando',
@@ -97,9 +98,10 @@ class Panel(Shell):
         self.snapshot=data
         for cell in data['cells']:
             quota=' | '.join(f"{terminal.duration(w['seconds'])}: {w['used']:.0f}%" for w in cell['windows'][:2]) or 'Sem leitura'
-            reserved=max(cell['reserved'].values(),default=0)
+            tight=headroom(cell,cell['windows'],'')
+            slack='n/d' if tight is None else 'no limite' if tight[0]<=0 else f'{tight[0]:.0f} pp'
             values=(cell['provider'],f"{cell['plan']} / x{cell['weight']:g}",'Pausada' if cell['paused'] else STATE.get(cell['auth'],cell['auth']),
-                    quota,f'{reserved:.1f}pp máx.',str(cell['active']),
+                    quota,slack,str(cell['active']),
                     ('Vencida' if data['at']-cell['observed']>600 else terminal.duration(data['at']-cell['observed'])) if cell['observed'] else 'Desconhecida')
             self.row(self.cells,cell['id'],cell.get('display_name') or cell['id'],values)
             self.cells.move(cell['id'],'','end')
@@ -138,10 +140,9 @@ class Panel(Shell):
         cell=next((c for c in self.snapshot['cells'] if selected and c['id']==selected[0]),None)
         if cell:
             parts=[]
+            limit=100-cell['reserve']
             for win in cell['windows']:
-                factor=cell['weight'] if win['seconds']<=86400 and not win.get('model') else cell['weekly_weight']
-                free=max(0,100-win['used']-cell['reserved'].get(win['key'],0)-cell['reserve'])*factor/100
-                parts.append(f"{win.get('model') or terminal.duration(win['seconds'])}: folga estimada {free:.2f}x, reset {terminal.reset_label(win['reset'])}")
+                parts.append(f"{win.get('model') or terminal.duration(win['seconds'])}: uso {win['used']:.0f}%, limite {limit:g}%, folga {max(0,limit-win['used']):.0f} pp, reset {terminal.reset_label(win['reset'])}")
             self.details.configure(text=' | '.join(parts)+f"\n{len(cell['workers'])} perfis • sem teto fixo de agentes"+(f" • {cell['error']}" if cell['error'] else '')+f"\nID para integrações: {cell['id']}")
         else:
             self.details.configure(text='Selecione uma conta para ver limites, resets e perfis.')

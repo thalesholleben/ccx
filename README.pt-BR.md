@@ -25,8 +25,8 @@
 
 O CCX gerencia uma frota local de contas Claude Code e Codex. Cadastre nome,
 provedor e plano, faça login pelo CLI oficial e deixe o escalonador escolher uma
-conta para cada tarefa conforme limites medidos, pesos dos planos e capacidade
-reservada. O painel compacto acompanha a frota; o serviço de execução continua
+conta para cada tarefa conforme os limites medidos: a mais folgada recebe o
+trabalho. O painel compacto acompanha a frota; o serviço de execução continua
 funcionando quando você fecha a janela.
 
 **A skill para agentes faz parte do produto.** Distribuída com o CCX e instalável
@@ -46,16 +46,18 @@ Contas pausadas, perfis ocupados e o intervalo de espera entre consultas são re
 conta real ou credencial aparece aqui.*
 
 Claude: Pro x1, Max 5 x5 e Max 20 x20. Codex: Plus x1 e Pro x5, sem opção Pro x20.
-Esses perfis não têm a mesma capacidade com o mesmo percentual.
-O CCX escolhe a conta antes de executar, reserva capacidade e mantém um perfil
-independente por agente simultâneo. Sem teto numérico de agentes: cota, perfis
-livres e conflito de escrita determinam a admissão.
+O CCX escolhe a conta antes de executar e mantém um perfil independente por
+agente simultâneo. A conta recebe tarefa enquanto todos os limites que valem
+(sessão, semanal e modelo) estão abaixo de 90%: os últimos 10% absorvem o trabalho
+que passa. Vence a mais folgada; até 5 pontos de diferença é empate, e vence a que
+reseta primeiro. Não há estimativa de custo por tarefa. Sem teto numérico de
+agentes: cota, perfis livres e conflito de escrita determinam a admissão.
 
 ## Skill para agentes
 
 A [skill CCX](skills/ccx/SKILL.md) orienta o agente a lê-la **antes de delegar
 trabalho**. Ela explica os comandos, o funcionamento interno, os limites e as
-estratégias de escolha de conta, considerando a folga ponderada, as margens e
+estratégias de escolha de conta, considerando a folga até o limite, a margem e
 os limites semanais ou por modelo. Ensina também a preservar permissões e
 isolamento, acompanhar tarefas e tratar timeout sem duplicar a execução.
 
@@ -84,10 +86,11 @@ python ccx-fleet.py run claude --cell ID_DA_CONTA --prompt-file tarefa.md --cwd 
 python scripts/install-skill.py both
 ```
 
-Sem `--cell`, o escalonador escolhe. A permissão padrão é somente leitura.
+Sem `--cell`, o escalonador escolhe. A permissão padrão é somente leitura, salvo
+um `defaults.json` na raiz do estado da instalação (ver `docs/features/fleet.md`).
 Timeout de espera preserva o trabalho: guarde o ID para esperar ou cancelar.
 Cada cadastro cria um worker; outro agente simultâneo nessa conta precisa de
-outro worker autenticado. Peso semanal padrão 1, margem 10% e custo estimado 15.
+outro worker autenticado. Margem padrão de 10%; não existe custo por tarefa.
 
 A tela principal acompanha a capacidade das contas. Tarefas são enviadas pelo
 CLI/integrações, sem formulário de criação no painel. Leia a skill antes de

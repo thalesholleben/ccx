@@ -30,7 +30,7 @@ ajuste avançado de peso, peso semanal e margem; não alterar sem necessidade e
 evidência. Não existe mais `--max-active`.
 
 ```powershell
-python ccx-fleet.py submit claude --cell ID_DA_CONTA --prompt-file tarefa.md --cwd C:\work\app --title "Revisar implementação" --cost 15 --request-id revisao-123
+python ccx-fleet.py submit claude --cell ID_DA_CONTA --prompt-file tarefa.md --cwd C:\work\app --title "Revisar implementação" --request-id revisao-123
 python ccx-fleet.py run codex --prompt-file tarefa.md --cwd C:\work\app --permission write --effort high --request-id implementacao-123 --timeout 900
 python ccx-fleet.py wait ID_DA_TAREFA --timeout 900
 python ccx-fleet.py cancel ID_DA_TAREFA
@@ -38,11 +38,21 @@ python ccx-fleet.py cancel ID_DA_TAREFA
 
 - `--model`: identificador compatível com o CLI instalado; preserve escolha explícita.
 - `--effort`: Claude low/medium/high/xhigh/max; Codex low/medium/high/xhigh.
-- `--cost`: estimativa de 0,1 a 80 pontos equivalentes x1, padrão 15.
+- `--cost`: removido. Se vier de um chamador antigo, é aceito, ignorado e avisado.
 - `--priority`: 0 a 10; maior primeiro, sem furar regras de cota/perfil/pasta.
 - `--cell`: somente aquela conta, sem fallback silencioso.
 - `--request-id`: deduplicação; reapresentação com conteúdo diferente é recusada.
+- `--permission`: `read-only` ou `write`. Omitido, vale o `defaults.json` da
+  instalação; sem o arquivo, `read-only`.
+- `--exclusive`: a tarefa não divide pasta (nem pai/filho) com outra. Por padrão,
+  toda tarefa `write` é exclusiva, salvo `exclusive_writes: false` no `defaults.json`.
 - Sem `--prompt-file`, lê stdin. Não passe prompt privado na linha de comando.
+
+`defaults.json` (raiz do estado, opcional): `permission`, `cli_mode` por provedor
+(modo das tarefas `write` sem `--cli-mode`), `exclusive_writes`, `link_skills`
+(liga as skills do usuário no perfil Claude antes de cada tarefa), `skills_source`
+e `profile_note` (texto anexado ao CLAUDE.md/AGENTS.md do perfil). Chave com `_` é
+comentário; chave desconhecida ou valor inválido recusa o envio (`invalid_defaults`).
 
 Saída de `submit` identifica o job. `run` imprime o ID em stderr e espera o resultado.
 `wait`: 0 concluída, 1 falha/cancelada/atenção, 3 serviço morto com tarefa na fila,
@@ -62,7 +72,7 @@ Não revoga tokens no provedor nem cancela assinatura. Só remover quando pedido
 ## Consulta rápida e protocolos
 
 `ccx.py stats` é um alias do status compacto da frota: três contas por linha,
-agrupadas por provedor. `status --details` mostra perfis, reservas e tarefas.
+agrupadas por provedor. `status --details` mostra perfis, folga e tarefas.
 `status --refresh` atualiza perfis ociosos sob o mesmo lock de login/execução.
 No painel, **Capacidade → ↻ Atualizar** faz a mesma consulta em segundo plano,
 respeitando contas pausadas, perfis ocupados e o intervalo de espera entre consultas.

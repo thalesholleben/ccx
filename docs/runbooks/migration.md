@@ -70,3 +70,16 @@ all weights, IDs, profiles and authentication. An old `pro` with a calibrated
 weight becomes `custom` without changing that weight. If the subscription is Pro
 x5, select it in **Editar conta** after the upgrade. The migration does not infer
 subscriptions or multiply existing capacity. Codex Pro x20 is not offered.
+
+## No job cost (schema 6)
+
+Job cost and per-job reservations are retired. An account takes work while every
+applicable window is below 100 minus its reserve (default 10); the most headroom
+wins, and accounts within 5 points of it are tied on the earliest reset. Schema 6
+keeps `jobs.cost` as history (0 for new jobs) and empties the reservations table,
+which stays only for runners still on older code. No service stop is required for
+this step: a running older service keeps working until you restart it, and its
+leftover rows are cleared when the new service starts. Live runners are untouched.
+Callers that still pass `--cost` or `cost=` keep working; the value is ignored with
+a warning, and a `--request-id` accepted with a cost still resolves to its job.
+Raise existing reserves with `cell configure CELL_ID --reserve 10` if they differ.

@@ -30,20 +30,31 @@ Pillow is optional for screenshots/icon exports. Runtime must stay stdlib-only.
   Do not clone grants, alter global client login, or open managed profiles externally.
 - Login, refresh and execution hold the same OS worker lock. Credential writes
   preserve unrelated fields and replace atomically; corrupt JSON never means empty.
-- Admission and reservation share one transaction. No numeric global/per-cell cap;
+- Admission and worker assignment share one transaction. No numeric global/per-cell cap;
   schema 3 keeps retired max_active columns at zero for compatibility only.
 - Unknown/stale quota or expired reset requires measurement, never projected zero.
   HTTP 429 is a measurement error; 401/403 block that profile for login.
-- Session and weekly weights differ. Keep model-scoped windows and conservative
-  reservations. Completed reservations need a delayed fresh measurement to release.
+- No job cost and no per-job reservation (since 2026-10-25). An account takes work
+  while every applicable window (session, weekly, model scope) is below 100 minus
+  its reserve (default 10); the reserve absorbs overrun, nothing estimates a job.
+  Most slack wins (limit minus usage on the tightest window, in the account's own
+  points); within 5 points the earliest reset of that window wins. All at limit:
+  the job waits with reason `limit_reached`. Plan weights do not affect the choice.
+  Legacy `--cost`/`cost=` is accepted, ignored and warned, never refused.
 - One ticket claim, one runner. Ambiguous failures do not replay prompts. Stop the
   service without killing live runners; close the panel without stopping service.
-- Overlapping paths exclude any job when one is a writer. Keep ownership until the
-  process tree exits, even after a terminal event.
+- Overlapping paths exclude any job when one is exclusive (every writer, unless
+  `exclusive_writes: false` in `<root>/defaults.json`; `--exclusive` asks per job).
+  Keep ownership until the process tree exits, even after a terminal event.
+- `<root>/defaults.json` holds installation defaults for omitted options. Missing
+  file means the public read-only defaults; an invalid file refuses the submission.
 - Preserve permissions, model, effort, recursion guards and explicit account affinity.
 - Errors/logs must not reveal credentials or private prompts. Never commit real state.
 - Schema 4 adds display_name without changing IDs or credentials. UI/CLI registration
   generates an internal ID; label edits preserve jobs, reservations and profile paths.
+- Schema 6 retires job cost: `jobs.cost` keeps history (0 for new jobs) and the
+  reservations table stays empty for runners on older code. A `request_id` hashed
+  with its old cost still matches the same request without it.
 - Schema 5 separates provider plan weights. Old Codex pro x1 becomes plus; calibrated
   old pro weights become custom unchanged. Never assume Claude Pro equals Codex Pro.
 - Account removal requires idle unlocked profiles and no queued affinity. Preserve

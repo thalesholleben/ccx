@@ -1,6 +1,7 @@
 """Um runner por ticket, dono exclusivo de seu perfil e da árvore de CLI."""
 import collections
 import json
+import sqlite3
 import subprocess
 import threading
 import time
@@ -8,6 +9,23 @@ import time
 import ccx
 from . import processes, providers
 from .store import event
+
+
+def _persistente(fn, tentativas=120, espera=1.0):
+    """Repete `fn` enquanto o SQLite da frota estiver travado por outro processo.
+
+    Uma trava que passa do `timeout` da conexao levantava `OperationalError` no
+    laco de espera do runner; o `except` generico marcava `runner_interrupted` e a
+    saida do runner fechava o Job Object, matando o CLI filho no meio do trabalho.
+    Em 28/09/2026 isso derrubou quatro agentes de uma vez, duas vezes no mesmo dia.
+    O filho nunca e abandonado por falha de leitura ou escrita de estado."""
+    for tentativa in range(tentativas):
+        try:
+            return fn()
+        except sqlite3.OperationalError:
+            if tentativa == tentativas - 1:
+                raise
+            time.sleep(espera)
 
 
 SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.')
@@ -124,14 +142,10 @@ def consume(stream, output):
         output.fail('stream_read_error')
 
 
-def finish(store, job_id, state, reason='', code=None, session=None, *, auth_error=None, attempted=True):
+def finish(store, job_id, state, reason='', code=None, session=None, *, auth_error=None):
     with store.transaction() as db:
         db.execute('UPDATE jobs SET state=?,reason=?,finished=?,exit_code=?,session=? WHERE id=?',
                    (state,reason,time.time(),code,session,job_id))
-        if attempted:
-            db.execute('UPDATE reservations SET release_after=? WHERE job_id=?', (time.time()+60,job_id))
-        else:
-            db.execute('DELETE FROM reservations WHERE job_id=?',(job_id,))
         if auth_error:
             worker=db.execute('SELECT worker_id FROM jobs WHERE id=?',(job_id,)).fetchone()[0]
             providers.auth_failure(db,worker,auth_error)
@@ -148,7 +162,6 @@ def run(store, job_id, ticket):
             changed=db.execute("UPDATE jobs SET state='failed',reason='profile_busy_before_start',finished=? WHERE id=? AND ticket=? AND state='starting' AND pid IS NULL",
                                (time.time(),job_id,ticket)).rowcount
             if changed:
-                db.execute('DELETE FROM reservations WHERE job_id=?',(job_id,))
                 event(db,'profile_busy_before_start',job_id)
         return 2
 
@@ -161,7 +174,6 @@ def run_locked(store, job, ticket):
         current=db.execute('SELECT * FROM jobs WHERE id=?',(job_id,)).fetchone()
         if current['state']=='starting' and current['ticket']==ticket and not current['pid'] and current['cancel']:
             db.execute("UPDATE jobs SET state='cancelled',finished=?,reason='operator_cancelled' WHERE id=?",(time.time(),job_id))
-            db.execute('DELETE FROM reservations WHERE job_id=?',(job_id,))
             return 130
         claimed = db.execute("UPDATE jobs SET state='running',pid=?,marker=? WHERE id=? AND ticket=? AND state='starting' AND pid IS NULL AND cancel=0",
                              (own['pid'],own['process_start'],job_id,ticket)).rowcount
@@ -175,6 +187,7 @@ def run_locked(store, job, ticket):
         tree = processes.ProcessTree()
         options = json.loads(job['options'])
         home = store.home(job['worker_id'])
+        providers.sync_profile(job['provider'],home,store.local_defaults())
         providers.prepare_idle(store,job['worker_id'])
         folder = store.root / 'jobs' / job_id
         prompt = ccx.read_json(folder / 'input.json')['prompt']
@@ -196,10 +209,17 @@ def run_locked(store, job, ticket):
         writer = threading.Thread(target=send,daemon=True)
         writer.start()
         while child.poll() is None:
-            current = store.one('SELECT cancel FROM jobs WHERE id=?', (job_id,))
+            try:
+                current = store.one('SELECT cancel FROM jobs WHERE id=?', (job_id,))
+            except sqlite3.OperationalError:
+                # Trava momentanea do SQLite da frota: o filho segue trabalhando.
+                time.sleep(1)
+                continue
             if current['cancel']:
-                with store.transaction() as db:
-                    db.execute("UPDATE jobs SET state='cancelling',reason='operator_cancelled' WHERE id=?",(job_id,))
+                def marcar_cancelamento():
+                    with store.transaction() as db:
+                        db.execute("UPDATE jobs SET state='cancelling',reason='operator_cancelled' WHERE id=?",(job_id,))
+                _persistente(marcar_cancelamento)
                 tree.terminate()  # Includes this runner; reconciliation confirms actual death.
                 return 130
             time.sleep(.25)
@@ -215,16 +235,16 @@ def run_locked(store, job, ticket):
                   'cli_background_pending' if output.pending else 'cli_empty_result')
         ccx.write_json(folder / 'result.json', {'text':output.text, 'session':output.session,
                                                 'diagnostics':{'reason':reason,**output.diagnostics()}})
-        cancelled = store.one('SELECT cancel FROM jobs WHERE id=?',(job_id,))['cancel']
-        finish(store,job_id,'cancelled' if cancelled else ('completed' if success else 'needs_attention'),
-               'operator_cancelled' if cancelled else reason,child.returncode,output.session,auth_error=output.auth_error)
+        cancelled = _persistente(lambda: store.one('SELECT cancel FROM jobs WHERE id=?',(job_id,)))['cancel']
+        _persistente(lambda: finish(store,job_id,'cancelled' if cancelled else ('completed' if success else 'needs_attention'),
+                                    'operator_cancelled' if cancelled else reason,child.returncode,output.session,auth_error=output.auth_error))
         return 0 if success and not cancelled else 1
     except providers.AuthError as exc:
-        finish(store,job_id,'failed',str(exc),auth_error=str(exc),attempted=spawned)
+        _persistente(lambda: finish(store,job_id,'failed',str(exc),auth_error=str(exc)))
         return 1
     except Exception:
-        finish(store,job_id,'needs_attention' if spawned else 'failed',
-               'runner_interrupted' if spawned else 'preflight_failed',attempted=spawned)
+        _persistente(lambda: finish(store,job_id,'needs_attention' if spawned else 'failed',
+                                    'runner_interrupted' if spawned else 'preflight_failed'))
         return 1
     finally:
         # Process exit closes the Job handle and kills any leftover descendants.
